@@ -9,6 +9,8 @@ from pydantic import BaseModel, field_validator
 from typing import Optional
 from datetime import datetime, timezone
 import httpx, asyncio, time, os
+
+_start_time: float = 0.0
 from urllib.parse import quote_plus
 
 try:
@@ -49,7 +51,8 @@ db = None
 
 @app.on_event("startup")
 async def startup():
-    global db
+    global db, _start_time
+    _start_time = time.time()
     if MONGO_ENABLED:
         try:
             client = AsyncIOMotorClient(MONGO_URI, serverSelectionTimeoutMS=3000)
@@ -62,6 +65,27 @@ async def startup():
         print("⚠  DISCORD_CONTACT_WEBHOOK not set")
     if not WEBHOOK_APPLY:
         print("⚠  DISCORD_APPLY_WEBHOOK not set")
+    asyncio.create_task(_self_ping_loop())
+
+
+# ── Self-ping keep-alive (prevents Render free tier sleeping) ─────
+SELF_PING_INTERVAL = 14 * 60  # 14 minutes
+
+async def _self_ping_loop():
+    """Pings own /ping endpoint every 14 min to keep Render awake."""
+    host = os.getenv("SELF_PING_URL", "")  # e.g. https://hazeltech.onrender.com
+    if not host:
+        print("ℹ  SELF_PING_URL not set — self-ping keep-alive disabled")
+        return
+    url = host.rstrip("/") + "/ping"
+    print(f"✅ Self-ping keep-alive active → {url} every {SELF_PING_INTERVAL // 60} min")
+    while True:
+        await asyncio.sleep(SELF_PING_INTERVAL)
+        try:
+            async with httpx.AsyncClient(timeout=10) as c:
+                await c.get(url)
+        except Exception as e:
+            print(f"⚠  Self-ping failed: {e}")
 
 # ── Rate limiter ─────────────────────────────────────────────────
 _rates: dict[str, float] = {}
@@ -131,9 +155,24 @@ class ApplyIn(BaseModel):
 async def root():
     return {"status": "ok", "service": "HazelTech API"}
 
+
+@app.get("/ping")
+async def ping():
+    """Lightweight UptimeRobot target — always responds if the server is alive."""
+    return {"pong": True}
+
+
 @app.get("/health")
 async def health():
-    return {"mongo": db is not None, "contact_webhook": bool(WEBHOOK_CONTACT), "apply_webhook": bool(WEBHOOK_APPLY)}
+    uptime_s = round(time.time() - _start_time) if _start_time else None
+    return {
+        "status":           "ok",
+        "mongo":            db is not None,
+        "contact_webhook":  bool(WEBHOOK_CONTACT),
+        "apply_webhook":    bool(WEBHOOK_APPLY),
+        "uptime_seconds":   uptime_s,
+        "timestamp":        utcnow(),
+    }
 
 @app.post("/contact", status_code=201)
 async def contact(payload: ContactIn, req: Request):
